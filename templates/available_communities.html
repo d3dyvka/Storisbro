@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Available Communities</title>
+</head>
+<body>
+    <h1>Available Communities</h1>
+    <ul id="available-communities">
+        {% for community in communities %}
+            <li>{{ community.name }} - {{ community.url }}</li>
+        {% empty %}
+            <li>No available communities</li>
+        {% endfor %}
+    </ul>
+</body>
+</html>

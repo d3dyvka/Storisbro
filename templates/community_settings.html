@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Community Settings</title>
+</head>
+<body>
+    <h1>Community Settings</h1>
+    <form method="POST" action="/api/community/setting/">
+        {% csrf_token %}
+        <label for="community_id">Community ID:</label>
+        <input type="number" id="community_id" name="community_id" required>
+
+        <label for="status">Status:</label>
+        <input type="text" id="status" name="status" required>
+
+        <button type="submit">Save Settings</button>
+    </form>
+</body>
+</html>

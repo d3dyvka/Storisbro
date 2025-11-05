@@ -1,0 +1,16 @@
+<h1>Мои сообщества</h1>
+
+{% if user.is_authenticated %}
+    {% if communities %}
+        <ul>
+            {% for community in communities %}
+                <li>{{ community.name }}</li>
+            {% endfor %}
+        </ul>
+    {% else %}
+        <p>У вас нет сообществ, либо не выполнена авторизация через ВКонтакте.</p>
+    {% endif %}
+{% else %}
+    <p>Для просмотра сообществ выполните вход через ВКонтакте.</p>
+    <a href="{% url 'social:begin' 'vk-oauth2' %}">Войти через ВКонтакте</a>
+{% endif %}

@@ -1,0 +1,449 @@
+# tests.py
+import io
+import random
+from datetime import datetime, timezone as dt_timezone
+from unittest import mock
+
+import pytest
+import factory
+from django.contrib.auth import get_user_model
+from django.utils import timezone as django_timezone
+from requests import exceptions as requests_exceptions
+from celery.exceptions import Retry
+
+# Импортируем тестируемый модуль
+import communities.tasks as tasks
+
+# Модели (по вашему файлу models.py)
+from communities.models import (
+    Group, Proxy, VKGroupToken, CommunityStatus,
+    PublicationTask, PublishedAd, PublishedVideo
+)
+
+# TelegramVideo модель из tgparser (tasks.py ожидает tgparser.models.TelegramVideo)
+from tgparser.models import TelegramVideo
+
+User = get_user_model()
+
+
+# -----------------------------
+# Factories (factory_boy)
+# -----------------------------
+class UserFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = User
+
+    username = factory.Sequence(lambda n: f"user{n}")
+    email = factory.LazyAttribute(lambda o: f"{o.username}@example.com")
+    password = factory.PostGenerationMethodCall("set_password", "password")
+
+
+class GroupFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = Group
+
+    name = factory.Sequence(lambda n: f"test-group-{n}")
+    vk_group_id = factory.Sequence(lambda n: 1000 + n)
+    photo = "https://example.com/group.png"
+
+
+class ProxyFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = Proxy
+
+    host = factory.Sequence(lambda n: f"1.1.1.{n}")
+    port = 8000
+    username = factory.Sequence(lambda n: f"user{n}")
+    password = factory.Sequence(lambda n: f"pass{n}")
+    is_active = True
+    failure_count = 0
+    # last_used auto_now, no need to set
+
+
+class VKGroupTokenFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = VKGroupToken
+
+    # Создаём пользователя (модель VKGroupToken требует user)
+    user = factory.SubFactory(UserFactory)
+    # По умолчанию генерируем group_id, но его можно переопределить
+    group_id = factory.Sequence(lambda n: 2000 + n)
+    access_token = factory.Sequence(lambda n: f"token-{n}")
+    expires_at = None
+
+    @factory.post_generation
+    def group(self, create, extracted, **kwargs):
+        """
+        Позволяет вызывать VKGroupTokenFactory(group=group_instance).
+        Так как в модели нет FK 'group', мы просто записываем group.vk_group_id в поле group_id.
+        """
+        if not extracted:
+            return
+        # extracted ожидается как instance Group
+        try:
+            self.group_id = extracted.vk_group_id
+            if create:
+                # Сохраняем изменения в БД
+                self.save(update_fields=["group_id"])
+        except Exception:
+            # если вдруг передали не тот объект — проигнорируем (тест упадёт позднее при отсутствии корректного токена)
+            pass
+
+class CommunityStatusFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = CommunityStatus
+
+    # CommunityStatus.group is OneToOne to Group
+    group = factory.SubFactory(GroupFactory)
+    is_enabled = True
+    # current_source field in your model has choices, but DB accepts arbitrary string; tasks expects free string (channel)
+    current_source = "test_channel"
+    ad_morning_enabled = True
+    ad_day_enabled = True
+    ad_evening_enabled = True
+
+
+class PublicationTaskFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = PublicationTask
+
+    group = factory.SubFactory(GroupFactory)
+    status = "pending"
+    celery_task_id = None
+    error_message = ""
+
+
+class TelegramVideoFactory(factory.django.DjangoModelFactory):
+    class Meta:
+        model = TelegramVideo
+
+    # tasks.py expects TelegramVideo to have 'channel' and 'file_path'
+    channel = "test_channel"
+    file_path = factory.LazyAttribute(lambda _: "https://fake-s3.example.com/bucket/vid1.mp4")
+
+
+# -----------------------------
+# Fixtures
+# -----------------------------
+@pytest.fixture(autouse=True)
+def fixed_random_seed():
+    """Фиксируем seed, чтобы jitter/sleep были детерминированы в тестах."""
+    random.seed(0)
+
+
+@pytest.fixture
+def download_video_from_s3_mock():
+    """
+    Мокаем download_video_from_s3 в tasks, чтобы всегда возвращать BytesIO.
+    Все S3-взаимодействия таким образом полностью замоканы.
+    """
+    fake_io = io.BytesIO(b"fake_video_content")
+    patcher = mock.patch("communities.tasks.download_video_from_s3", return_value=fake_io)
+    mocked = patcher.start()
+    yield mocked
+    patcher.stop()
+
+
+@pytest.fixture
+def celery_app(monkeypatch):
+    """
+    Фикстура для Celery: включаем task_always_eager=True, чтобы .delay() выполнял задачу синхронно.
+    (Меняем current_app.conf глобально на время теста.)
+    """
+    from celery import current_app
+    # сохраняем оригинал
+    orig_conf = dict(current_app.conf)
+    current_app.conf.update(task_always_eager=True)
+    try:
+        yield current_app
+    finally:
+        # восстановление конфигурации — аккуратно, ставим обратно только ключы, которые изменяли
+        current_app.conf.update(**orig_conf)
+
+
+@pytest.fixture
+def ensure_time_morning(monkeypatch):
+    """
+    Зафиксируем время как утро (hour < 12), чтобы слот рекламы сработал при ad_morning_enabled True.
+    tasks использует `timezone.localtime()` — переопределим эту функцию на фиксированный момент.
+    """
+    fixed_dt = datetime(2020, 1, 1, 10, 0, 0, tzinfo=dt_timezone.utc)
+    # Переопределяем функцию localtime у объекта timezone, который импортирован в tasks
+    monkeypatch.setattr(tasks.timezone, "localtime", lambda: fixed_dt)
+    yield
+
+
+# -----------------------------
+# Tests
+# -----------------------------
+@pytest.mark.django_db(transaction=True)
+class TestPublicationWorker:
+    """
+    Интеграционные тесты для publish_story_for_group (tasks.publish_story_for_group)
+    соответствующие чек-листу из vk_flood_formatted.md
+    """
+
+    def _make_group_token_status(self, *, vk_group_id=None, current_source="test_channel"):
+        """
+        Удобный хелпер для создания Group + VKGroupToken + CommunityStatus.
+        Возвращает (group, token, status)
+        """
+        group = GroupFactory(vk_group_id=vk_group_id) if vk_group_id else GroupFactory()
+        token = VKGroupTokenFactory(group=group, group_id=group.vk_group_id)
+        # Ensure VKGroupToken.user exists (factory does)
+        status = CommunityStatusFactory(group=group, current_source=current_source)
+        return group, token, status
+
+    # --------------------------
+    # Test 1: Happy path
+    # --------------------------
+    def test_publication_succeeds_on_happy_path(
+        self, celery_app, download_video_from_s3_mock, ensure_time_morning
+    ):
+        """
+        Базовый путь: реклама + контент публикуются успешно.
+        Проверки:
+          - execute_vk_upload был вызван
+          - созданы PublishedAd и PublishedVideo
+          - PublicationTask.status == 'success'
+          - release_proxy был вызван
+        """
+        # Setup: Group + Token + Proxy + Status + PublicationTask + TelegramVideo
+        group = GroupFactory()
+        token = VKGroupTokenFactory(group=group, group_id=group.vk_group_id)
+        proxy = ProxyFactory()
+        status = CommunityStatusFactory(group=group, current_source="test_channel",
+                                        ad_morning_enabled=True, ad_day_enabled=True, ad_evening_enabled=True)
+        # Content video to be published
+        tv = TelegramVideoFactory(channel="test_channel")
+        pub_task = PublicationTaskFactory(group=group, status="pending")
+
+        ad_cfg = {"filename": "реклама/1.mp4", "link_text": "to_store", "link_url": "https://vk.cc/short"}
+
+        # Мокаем execute_vk_upload -> успешный ответ
+        mock_exec = mock.Mock(return_value={"story_id": 111, "story_owner_id": 222})
+        patch_exec = mock.patch("communities.tasks.execute_vk_upload", mock_exec)
+        patch_exec.start()
+
+        # Мокаем get_available_proxy, чтобы вернуть наш proxy (task будет освобождать его)
+        patch_get_proxy = mock.patch("communities.tasks.get_available_proxy", return_value=proxy)
+        patch_get_proxy.start()
+
+        # Мокаем release_proxy, чтобы проверить вызов
+        mock_release = mock.Mock()
+        patch_release = mock.patch("communities.tasks.release_proxy", mock_release)
+        patch_release.start()
+
+        try:
+            # Action
+            try:
+                tasks.publish_story_for_group.delay(publication_task_id=pub_task.id, ad_cfg=ad_cfg)
+            except Retry:
+                pytest.fail("Task unexpectedly retried on happy path")
+
+            # Asserts
+            assert mock_exec.called, "execute_vk_upload должен быть вызван в happy path"
+
+            assert PublishedAd.objects.filter(group=group, ad_key=ad_cfg["filename"]).exists(), \
+                "PublishedAd не был создан"
+
+            assert PublishedVideo.objects.filter(group=group).exists(), "PublishedVideo не был создан"
+
+            pub_task.refresh_from_db()
+            assert pub_task.status == "success", f"Ожидали status='success', получили '{pub_task.status}'"
+
+            assert mock_release.called, "release_proxy не был вызван в finally"
+            # Проверим, что release_proxy вызывался с id прокси (последний вызов)
+            last_call_args = mock_release.call_args_list[-1][0]
+            assert last_call_args[0] == proxy.id
+
+        finally:
+            patch_exec.stop()
+            patch_get_proxy.stop()
+            patch_release.stop()
+
+    # --------------------------
+    # Test 2: Proxy failure handling
+    # --------------------------
+    def test_publish_retries_and_marks_proxy_failed_on_network_error(
+        self, celery_app, download_video_from_s3_mock, ensure_time_morning
+    ):
+        """
+        Симулируем RequestException от execute_vk_upload -> ожидаем retry, прокси помечается failed (failure_count++).
+        """
+        group = GroupFactory()
+        token = VKGroupTokenFactory(group=group, group_id=group.vk_group_id)
+        proxy = ProxyFactory(is_active=True, failure_count=0)
+        status = CommunityStatusFactory(group=group, current_source="test_channel",
+                                        ad_morning_enabled=False, ad_day_enabled=True, ad_evening_enabled=True)
+        TelegramVideoFactory(channel="test_channel")
+        pub_task = PublicationTaskFactory(group=group, status="pending")
+
+        # Patch get_available_proxy -> our proxy
+        patch_get_proxy = mock.patch("communities.tasks.get_available_proxy", return_value=proxy)
+        patch_get_proxy.start()
+
+        # execute_vk_upload бросает RequestException (симуляция сетевой/прокси ошибки)
+        mock_exec = mock.Mock(side_effect=requests_exceptions.RequestException("network/proxy failure"))
+        patch_exec = mock.patch("communities.tasks.execute_vk_upload", mock_exec)
+        patch_exec.start()
+
+        # Мы не хотим, чтобы release_proxy/mark_proxy_as_failed делали непредвиденное; но mark_proxy_as_failed
+        # должен работать с реальным Proxy в БД, поэтому не патчим его (проверим увеличение failure_count).
+        try:
+            with pytest.raises(Retry):
+                tasks.publish_story_for_group.delay(publication_task_id=pub_task.id, ad_cfg=None)
+
+            pub_task.refresh_from_db()
+            assert pub_task.status == "retrying", "Ожидали status='retrying' после RequestException"
+
+            # Проверяем, что failure_count увеличился
+            proxy.refresh_from_db()
+            assert proxy.failure_count >= 1, "failure_count прокси не увеличился после ошибки"
+
+        finally:
+            patch_exec.stop()
+            patch_get_proxy.stop()
+
+    # --------------------------
+    # Test 3: Flood control handling (Retry then success)
+    # --------------------------
+    def test_handles_vk_flood_control_by_retrying_then_succeeding(
+        self, celery_app, download_video_from_s3_mock, ensure_time_morning
+    ):
+        """
+        Имитируем временный VK 'flood control' — сначала execute_vk_upload бросает RequestException,
+        затем возвращает успех. Проверяем, что execute_vk_upload вызван >=2 раз и публикация завершается success.
+        """
+        group = GroupFactory()
+        token = VKGroupTokenFactory(group=group, group_id=group.vk_group_id)
+        proxy = ProxyFactory()
+        status = CommunityStatusFactory(group=group, current_source="test_channel", ad_morning_enabled=False)
+        TelegramVideoFactory(channel="test_channel")
+        pub_task = PublicationTaskFactory(group=group, status="pending")
+
+        # Force use our proxy
+        patch_get_proxy = mock.patch("communities.tasks.get_available_proxy", return_value=proxy)
+        patch_get_proxy.start()
+
+        # execute_vk_upload: 1) RequestException, 2) success
+        mock_exec = mock.Mock(side_effect=[
+            requests_exceptions.RequestException("VK API Error: 9 Flood control"),
+            {"story_id": 999, "story_owner_id": 1000}
+        ])
+        patch_exec = mock.patch("communities.tasks.execute_vk_upload", mock_exec)
+        patch_exec.start()
+
+        # Patch release_proxy to avoid extra DB effects and to assert calls
+        mock_release = mock.Mock()
+        patch_release = mock.patch("communities.tasks.release_proxy", mock_release)
+        patch_release.start()
+
+        try:
+            # В eager-режиме Celery может бросить Retry на первой попытке; повторный запуск может быть выполнен
+            # автоматически или нет в зависимости от конфигурации, поэтому вызываем и ловим Retry, а затем
+            # при необходимости запускаем задачу ещё раз, чтобы достичь успешного второго вызова.
+            try:
+                tasks.publish_story_for_group.delay(publication_task_id=pub_task.id, ad_cfg=None)
+            except Retry:
+                # Попробуем ещё раз (симуляция перезапуска worker'а)
+                try:
+                    tasks.publish_story_for_group.delay(publication_task_id=pub_task.id, ad_cfg=None)
+                except Retry:
+                    # Если снова Retry — ок, будем проверять состояние
+                    pass
+
+            assert mock_exec.call_count >= 2, f"Ожидали >=2 вызова execute_vk_upload, получили {mock_exec.call_count}"
+
+            pub_task.refresh_from_db()
+            assert pub_task.status == "success", f"Ожидали status 'success' после успешной повторной попытки, получили '{pub_task.status}'"
+
+            # Ожидаем, что либо PublishedVideo либо PublishedAd создался
+            assert PublishedVideo.objects.filter(group=group).exists() or PublishedAd.objects.filter(group=group).exists(), \
+                "Ожидали создание PublishedVideo или PublishedAd после успешной публикации"
+
+        finally:
+            patch_exec.stop()
+            patch_get_proxy.stop()
+            patch_release.stop()
+
+    # --------------------------
+    # Test 4: Proxy isolation (exact URL forwarded)
+    # --------------------------
+    def test_worker_uses_exact_proxy_url_assigned(self, celery_app, download_video_from_s3_mock, ensure_time_morning):
+        """
+        Проверяем, что execute_vk_upload получает proxy_url равным proxy.get_proxy_url().
+        """
+        proxy = ProxyFactory(host="1.1.1.1", port=8000, username="user", password="pass")
+        group = GroupFactory()
+        token = VKGroupTokenFactory(group=group, group_id=group.vk_group_id)
+        status = CommunityStatusFactory(group=group, current_source="test_channel", ad_morning_enabled=False)
+        TelegramVideoFactory(channel="test_channel")
+        pub_task = PublicationTaskFactory(group=group, status="pending")
+
+        patch_get_proxy = mock.patch("communities.tasks.get_available_proxy", return_value=proxy)
+        patch_get_proxy.start()
+
+        # Словарь для захвата аргумента proxy_url
+        captured = {}
+
+        def fake_execute(group_arg, access_token, proxy_url, video_io, ad_text=None, ad_url=None):
+            captured['proxy_url'] = proxy_url
+            return {"story_id": 1, "story_owner_id": 1}
+
+        patch_exec = mock.patch("communities.tasks.execute_vk_upload", new=fake_execute)
+        patch_exec.start()
+
+        try:
+            tasks.publish_story_for_group.delay(publication_task_id=pub_task.id, ad_cfg=None)
+
+            # Проверка: proxy_url передан и совпадает с proxy.get_proxy_url()
+            assert 'proxy_url' in captured, "execute_vk_upload не был вызван"
+            assert captured['proxy_url'] == proxy.get_proxy_url(), \
+                f"Ожидали proxy_url == {proxy.get_proxy_url()}, получили {captured['proxy_url']}"
+
+            pub_task.refresh_from_db()
+            assert pub_task.status == "success"
+        finally:
+            patch_exec.stop()
+            patch_get_proxy.stop()
+
+    # --------------------------
+    # Test 5: No proxies available -> proxy_url is None
+    # --------------------------
+    def test_when_no_active_proxy_use_server_ip_and_succeed(self, celery_app, download_video_from_s3_mock, ensure_time_morning):
+        """
+        Если get_available_proxy() возвращает None, то execute_vk_upload должен получить proxy_url=None.
+        Задача должна успешно завершиться.
+        """
+        group = GroupFactory()
+        token = VKGroupTokenFactory(group=group, group_id=group.vk_group_id)
+        # Делаем все прокси неактивными в БД, но также явно патчим get_available_proxy->None
+        Proxy.objects.all().update(is_active=False)
+        status = CommunityStatusFactory(group=group, current_source="test_channel", ad_morning_enabled=False)
+        TelegramVideoFactory(channel="test_channel")
+        pub_task = PublicationTaskFactory(group=group, status="pending")
+
+        patch_get_proxy = mock.patch("communities.tasks.get_available_proxy", return_value=None)
+        patch_get_proxy.start()
+
+        captured = {}
+
+        def fake_execute(group_arg, access_token, proxy_url, video_io, ad_text=None, ad_url=None):
+            captured['proxy_url'] = proxy_url
+            return {"story_id": 77, "story_owner_id": 88}
+
+        patch_exec = mock.patch("communities.tasks.execute_vk_upload", new=fake_execute)
+        patch_exec.start()
+
+        try:
+            tasks.publish_story_for_group.delay(publication_task_id=pub_task.id, ad_cfg=None)
+
+            assert 'proxy_url' in captured, "execute_vk_upload не вызван"
+            assert captured['proxy_url'] is None, f"Ожидали proxy_url == None, получили {captured['proxy_url']}"
+
+            pub_task.refresh_from_db()
+            assert pub_task.status == "success"
+        finally:
+            patch_exec.stop()
+            patch_get_proxy.stop()

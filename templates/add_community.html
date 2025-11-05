@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Add Community</title>
+</head>
+<body>
+    <h1>Add Community</h1>
+    <form method="POST" action="/api/community/" enctype="application/x-www-form-urlencoded">
+        {% csrf_token %}
+        <label for="url">Community URL:</label>
+        <input type="text" id="url" name="url" placeholder="Optional if using name">
+
+        <label for="name">Community Name:</label>
+        <input type="text" id="name" name="name" placeholder="Optional if using URL">
+
+        <label for="user">User ID:</label>
+        <input type="number" id="user" name="user" required>
+
+        <button type="submit">Add Community</button>
+    </form>
+</body>
+</html>

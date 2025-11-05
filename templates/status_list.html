@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Status List</title>
+</head>
+<body>
+    <h1>Status List</h1>
+    <ul id="status-list">
+        {% for status in statuses %}
+            <li>{{ status.name }}</li>
+        {% empty %}
+            <li>No statuses available</li>
+        {% endfor %}
+    </ul>
+</body>
+</html>
